@@ -6,6 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "build:static": "node scripts/build-static.mjs",
+    "build:standalone": "node scripts/build-standalone.mjs",
     "start": "next start",
     "preview": "npx --yes serve dist",
     "lint": "eslint"

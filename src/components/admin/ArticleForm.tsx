@@ -28,6 +28,11 @@ import {
   validateArticleInput,
 } from "@/lib/admin/articles-service";
 import {
+  buildRevalidationPayloadAfterSave,
+  requestBlogRevalidation,
+  type BlogRevalidationPayload,
+} from "@/lib/admin/revalidate-blog";
+import {
   createArticle,
   publishArticle,
   unpublishArticle,
@@ -135,6 +140,10 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
     title: string;
     message: string;
   } | null>(null);
+  const [pendingRevalidation, setPendingRevalidation] =
+    useState<BlogRevalidationPayload | null>(null);
+  const [retryingRevalidation, setRetryingRevalidation] = useState(false);
+  const [createdArticleId, setCreatedArticleId] = useState<string | null>(null);
 
   const topAnchorRef = useRef<HTMLDivElement>(null);
 
@@ -338,29 +347,71 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
     setSubmittingAction(null);
 
     if (result.ok) {
+      const previousStatus = mode === "create" ? null : persistedStatus;
+      const previousSlug = mode === "create" ? undefined : persistedValues.slug;
       const refreshedValues = buildInitialValues(result.data);
-      const statusChanged = result.data.status !== persistedStatus;
       setValues(refreshedValues);
       setPersistedValues(refreshedValues);
       setPersistedStatus(result.data.status);
       setSelectedFile(null);
       setRemoveFeaturedImage(false);
+      setPendingRevalidation(null);
       if (localPreviewUrl) {
         URL.revokeObjectURL(localPreviewUrl);
         setLocalPreviewUrl(null);
       }
-      const staticNote =
-        isAdmin && (result.data.status === "published" || statusChanged)
-          ? " Recuerda reconstruir y desplegar el sitio estático para reflejar el cambio en el blog público."
-          : "";
-      setFeedback({
-        kind: "success",
-        title:
-          result.data.status === "published" ? "Artículo publicado" : "Borrador guardado",
-        message: `Los cambios se guardaron correctamente en PocketBase.${staticNote}`,
-      });
-      if (mode === "create") {
-        router.replace(`/admin/articulos/editar/?id=${encodeURIComponent(result.data.id)}`);
+
+      const revalidationPayload = isAdmin
+        ? buildRevalidationPayloadAfterSave({
+            mode,
+            articleId: result.data.id,
+            previousStatus,
+            nextStatus: result.data.status,
+            previousSlug,
+            nextSlug: result.data.slug,
+          })
+        : null;
+
+      if (!revalidationPayload) {
+        setFeedback({
+          kind: "success",
+          title:
+            result.data.status === "published" ? "Artículo publicado" : "Borrador guardado",
+          message: "Los cambios se guardaron correctamente en PocketBase.",
+        });
+        if (mode === "create") {
+          router.replace(`/admin/articulos/editar/?id=${encodeURIComponent(result.data.id)}`);
+        }
+      } else {
+        const revalResult = await requestBlogRevalidation(revalidationPayload);
+        if (revalResult.ok) {
+          setFeedback({
+            kind: "success",
+            title:
+              result.data.status === "published"
+                ? "Artículo publicado y blog actualizado"
+                : "Artículo despublicado y blog actualizado",
+            message:
+              "Los cambios se guardaron en PocketBase y la actualización inmediata del blog público se solicitó correctamente.",
+          });
+          if (mode === "create") {
+            router.replace(`/admin/articulos/editar/?id=${encodeURIComponent(result.data.id)}`);
+          }
+        } else {
+          console.error("[admin:revalidate] Revalidation failed after save", {
+            action: revalidationPayload.action,
+            status: revalResult.status,
+          });
+          setPendingRevalidation(revalidationPayload);
+          if (mode === "create") {
+            setCreatedArticleId(result.data.id);
+          }
+          setFeedback({
+            kind: "pending",
+            title: "Guardado en PocketBase — actualización pública pendiente",
+            message: `El artículo se guardó correctamente en PocketBase, pero no se pudo actualizar el blog público (${revalResult.message ?? "error de conexión"}). Puedes reintentar sin volver a guardar.`,
+          });
+        }
       }
     } else {
       setFeedback({
@@ -371,6 +422,35 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
     }
 
     scrollToFeedback();
+  };
+
+  const handleRetryRevalidation = async () => {
+    if (!pendingRevalidation || retryingRevalidation) return;
+    setRetryingRevalidation(true);
+    const revalResult = await requestBlogRevalidation(pendingRevalidation);
+    setRetryingRevalidation(false);
+
+    if (revalResult.ok) {
+      setPendingRevalidation(null);
+      setFeedback({
+        kind: "success",
+        title: "Blog público actualizado",
+        message: "La actualización inmediata del blog público se completó correctamente.",
+      });
+      if (mode === "create" && createdArticleId) {
+        router.replace(`/admin/articulos/editar/?id=${encodeURIComponent(createdArticleId)}`);
+      }
+    } else {
+      console.error("[admin:revalidate] Retry failed", {
+        action: pendingRevalidation.action,
+        status: revalResult.status,
+      });
+      setFeedback({
+        kind: "pending",
+        title: "Guardado en PocketBase — actualización pública aún pendiente",
+        message: `El artículo sigue guardado en PocketBase, pero el reintento falló (${revalResult.message ?? "error de conexión"}).`,
+      });
+    }
   };
 
   const handleFormSubmit = (event: FormEvent<HTMLFormElement>) => {
@@ -445,9 +525,26 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
           ) : (
             <Info aria-hidden className="mt-0.5 size-4 shrink-0 text-gold-dark" />
           )}
-          <div>
+          <div className="flex-1">
             <p className="font-semibold">{feedback.title}</p>
             <p className="mt-0.5 opacity-90">{feedback.message}</p>
+            {pendingRevalidation && (
+              <button
+                type="button"
+                onClick={handleRetryRevalidation}
+                disabled={retryingRevalidation}
+                className="mt-2.5 inline-flex items-center gap-1.5 rounded-sm border border-forest/30 bg-white px-3 py-1.5 font-sans text-[11px] font-medium text-forest transition-colors hover:bg-cream disabled:opacity-60"
+              >
+                {retryingRevalidation ? (
+                  <Loader2 aria-hidden className="size-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw aria-hidden className="size-3.5" />
+                )}
+                <span>
+                  {retryingRevalidation ? "Reintentando…" : "Reintentar actualización pública"}
+                </span>
+              </button>
+            )}
           </div>
         </div>
       )}

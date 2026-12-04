@@ -21,7 +21,7 @@ export const metadata: Metadata = {
   },
 };
 
-export const revalidate = 60;
+// On-demand revalidation via POST /internal/revalidate-blog/ (no periodic ISR polling).
 
 export default async function BlogPage() {
   const { items: articles } = await publicBlogService.getPublishedArticles({

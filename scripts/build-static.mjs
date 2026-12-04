@@ -20,6 +20,7 @@ const NEXT_DIR = path.join(ROOT, ".next");
 const SERVER_ONLY_ENTRIES = [
   "src/app/admin/(panel)/articulos/[id]",
   "src/app/api",
+  "src/app/internal",
   "src/proxy.ts",
 ];
 

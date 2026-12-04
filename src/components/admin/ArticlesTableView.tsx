@@ -9,7 +9,9 @@ import {
   ChevronRight,
   Eye,
   FilePlus2,
+  Loader2,
   Pencil,
+  RefreshCw,
   Search,
   Trash2,
   X,
@@ -17,6 +19,11 @@ import {
 import { Card, CardContent } from "@/components/ui/card";
 import StatusBadge from "@/components/admin/StatusBadge";
 import { formatAdminDate } from "@/lib/admin/articles-service";
+import {
+  buildRevalidationPayloadAfterDelete,
+  requestBlogRevalidation,
+  type BlogRevalidationPayload,
+} from "@/lib/admin/revalidate-blog";
 import { clientArticlesService } from "@/lib/pocketbase/articles-client";
 import {
   ARTICLE_CATEGORIES,
@@ -46,6 +53,13 @@ export default function ArticlesTableView({
   const [previewArticle, setPreviewArticle] = useState<Article | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<{
+    kind: "success" | "pending";
+    message: string;
+  } | null>(null);
+  const [pendingRevalidation, setPendingRevalidation] =
+    useState<BlogRevalidationPayload | null>(null);
+  const [retryingRevalidation, setRetryingRevalidation] = useState(false);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -95,6 +109,8 @@ export default function ArticlesTableView({
 
     setDeletingId(article.id);
     setActionError(null);
+    setActionNotice(null);
+    setPendingRevalidation(null);
     const result = await clientArticlesService.delete(article.id);
     setDeletingId(null);
 
@@ -108,6 +124,60 @@ export default function ArticlesTableView({
     if (previewArticle?.id === article.id) {
       setPreviewArticle(null);
     }
+
+    const revalidationPayload = buildRevalidationPayloadAfterDelete({
+      articleId: article.id,
+      status: article.status,
+      slug: article.slug,
+    });
+
+    if (!revalidationPayload) {
+      setActionNotice({
+        kind: "success",
+        message: "Borrador eliminado correctamente de PocketBase.",
+      });
+      return;
+    }
+
+    const revalResult = await requestBlogRevalidation(revalidationPayload);
+    if (revalResult.ok) {
+      setActionNotice({
+        kind: "success",
+        message: "Artículo eliminado de PocketBase y blog público actualizado.",
+      });
+    } else {
+      console.error("[admin:revalidate] Revalidation failed after delete", {
+        status: revalResult.status,
+      });
+      setPendingRevalidation(revalidationPayload);
+      setActionNotice({
+        kind: "pending",
+        message: `El artículo se eliminó de PocketBase, pero la actualización del blog público quedó pendiente (${revalResult.message ?? "error de conexión"}).`,
+      });
+    }
+  };
+
+  const handleRetryRevalidation = async () => {
+    if (!pendingRevalidation || retryingRevalidation) return;
+    setRetryingRevalidation(true);
+    const revalResult = await requestBlogRevalidation(pendingRevalidation);
+    setRetryingRevalidation(false);
+
+    if (revalResult.ok) {
+      setPendingRevalidation(null);
+      setActionNotice({
+        kind: "success",
+        message: "Blog público actualizado correctamente.",
+      });
+    } else {
+      console.error("[admin:revalidate] Retry failed after delete", {
+        status: revalResult.status,
+      });
+      setActionNotice({
+        kind: "pending",
+        message: `El artículo ya fue eliminado de PocketBase, pero el reintento falló (${revalResult.message ?? "error de conexión"}).`,
+      });
+    }
   };
 
   return (
@@ -118,6 +188,36 @@ export default function ArticlesTableView({
           className="rounded-sm border border-clay/35 bg-clay/[0.06] px-4 py-3 text-xs text-clay"
         >
           {actionError}
+        </div>
+      )}
+
+      {actionNotice && (
+        <div
+          role="status"
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-sm border px-4 py-3 text-xs ${
+            actionNotice.kind === "success"
+              ? "border-forest/30 bg-forest/10 text-forest"
+              : "border-gold-dark/35 bg-gold-light/25 text-forest"
+          }`}
+        >
+          <span>{actionNotice.message}</span>
+          {pendingRevalidation && (
+            <button
+              type="button"
+              onClick={handleRetryRevalidation}
+              disabled={retryingRevalidation}
+              className="inline-flex items-center gap-1.5 rounded-sm border border-forest/30 bg-white px-3 py-1.5 font-sans text-[11px] font-medium text-forest transition-colors hover:bg-cream disabled:opacity-60"
+            >
+              {retryingRevalidation ? (
+                <Loader2 aria-hidden className="size-3.5 animate-spin" />
+              ) : (
+                <RefreshCw aria-hidden className="size-3.5" />
+              )}
+              <span>
+                {retryingRevalidation ? "Reintentando…" : "Reintentar actualización pública"}
+              </span>
+            </button>
+          )}
         </div>
       )}
 

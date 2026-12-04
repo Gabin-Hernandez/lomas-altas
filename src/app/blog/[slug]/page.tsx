@@ -11,7 +11,9 @@ import {
   publicBlogService,
 } from "@/lib/blog";
 
-export const revalidate = 60;
+// On-demand revalidation via POST /internal/revalidate-blog/ (no periodic ISR polling).
+// Next.js defaults `dynamicParams` to `true` in standalone mode so newly published
+// slugs render on demand without requiring a rebuild, while staying compatible with static export.
 
 interface BlogArticlePageProps {
   params: Promise<{ slug: string }>;

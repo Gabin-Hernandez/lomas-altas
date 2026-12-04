@@ -257,6 +257,9 @@ async function validateStandaloneOutput({ pbUrl, siteUrl }) {
     assertExists(path.join(".next/server/app", rel), "file");
   }
 
+  // 3b. On-demand blog revalidation Route Handler (must be present in standalone server)
+  assertExists(".next/server/app/internal/revalidate-blog/route.js", "file");
+
   // 4. SEO artifacts (robots.txt and sitemap.xml)
   const robotsBodyPath = assertExists(".next/server/app/robots.txt.body", "file");
   const robotsBody = fs.readFileSync(robotsBodyPath, "utf8");

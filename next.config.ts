@@ -9,6 +9,7 @@ const nextConfig: NextConfig = {
         trailingSlash: true,
         images: {
           unoptimized: true,
+          qualities: [75, 80, 90, 100],
         },
       }
     : {

@@ -1,9 +1,11 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
-import { useRouter } from "next/navigation";
+import { useEffect, useState, type FormEvent } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { AlertCircle, Eye, EyeOff, Loader2, Lock } from "lucide-react";
-import { authService, validateLoginCredentials } from "@/lib/admin/auth";
+import { useAdminAuth } from "@/components/admin/AdminAuthProvider";
+import { validateLoginCredentials } from "@/lib/admin/auth";
+import { sanitizeClientAdminRedirectPath } from "@/lib/admin/client-auth";
 import type { LoginCredentials } from "@/lib/admin/types";
 
 interface LoginFormProps {
@@ -18,10 +20,21 @@ const INPUT_CLASS =
   "mt-1.5 w-full rounded-sm border border-forest/30 bg-cream/60 px-3.5 py-2.5 font-sans text-sm text-forest placeholder:text-[#5c4a2c]/60 transition-colors focus:border-forest focus:bg-white focus:outline-none focus:ring-2 focus:ring-gold-dark/40 aria-[invalid=true]:border-clay";
 
 export default function LoginForm({
-  nextPath = "/admin/dashboard",
+  nextPath,
   sessionExpired = false,
 }: LoginFormProps) {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const { status, errorMessage: providerError, signIn } = useAdminAuth();
+
+  const resolvedNext = sanitizeClientAdminRedirectPath(
+    searchParams.get("next") ?? nextPath
+  );
+  const resolvedExpired =
+    sessionExpired ||
+    searchParams.get("reason") === "expired" ||
+    status === "expired";
+
   const [credentials, setCredentials] = useState<LoginCredentials>({
     email: "",
     password: "",
@@ -30,17 +43,30 @@ export default function LoginForm({
   const [submitted, setSubmitted] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(
-    sessionExpired ? "Tu sesión ha expirado. Inicia sesión nuevamente." : null
-  );
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (status === "authenticated") {
+      router.replace(resolvedNext);
+    }
+  }, [status, resolvedNext, router]);
 
   const errors = validateLoginCredentials(credentials);
   const emailError = touched.email || submitted ? errors.email : undefined;
   const passwordError = touched.password || submitted ? errors.password : undefined;
 
+  const isCheckingSession = status === "hydrating" || status === "validating";
+  const displayedError =
+    authError ??
+    (status === "connection_error"
+      ? providerError
+      : resolvedExpired
+      ? providerError ?? "Tu sesión ha expirado. Inicia sesión nuevamente."
+      : null);
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (loading) return;
+    if (loading || isCheckingSession) return;
 
     setSubmitted(true);
     setAuthError(null);
@@ -50,7 +76,7 @@ export default function LoginForm({
     }
 
     setLoading(true);
-    const result = await authService.signIn(credentials);
+    const result = await signIn(credentials);
 
     if (!result.ok) {
       setLoading(false);
@@ -58,8 +84,7 @@ export default function LoginForm({
       return;
     }
 
-    router.replace(nextPath);
-    router.refresh();
+    router.replace(resolvedNext);
   };
 
   return (
@@ -69,15 +94,19 @@ export default function LoginForm({
       className="form-lomas space-y-5"
       aria-label="Inicio de sesión administrativo"
     >
-      {authError && (
+      {displayedError && (
         <div
           role="alert"
           className="flex items-start gap-2.5 rounded-sm border border-clay/30 bg-clay/[0.06] px-4 py-3 text-xs leading-relaxed text-clay"
         >
           <AlertCircle aria-hidden className="mt-0.5 size-4 shrink-0" />
           <div>
-            <p className="font-semibold">No se pudo iniciar sesión</p>
-            <p className="mt-0.5">{authError}</p>
+            <p className="font-semibold">
+              {status === "connection_error" && !authError
+                ? "Error de conexión"
+                : "No se pudo iniciar sesión"}
+            </p>
+            <p className="mt-0.5">{displayedError}</p>
           </div>
         </div>
       )}
@@ -145,10 +174,11 @@ export default function LoginForm({
 
       <button
         type="submit"
-        aria-disabled={loading}
-        className="flex w-full items-center justify-center gap-2 rounded-sm bg-forest px-4 py-3 font-sans text-xs font-semibold uppercase tracking-[0.18em] text-cream transition-colors hover:bg-forest-dark focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold-dark aria-[disabled=true]:cursor-not-allowed aria-[disabled=true]:opacity-60"
+        disabled={loading || isCheckingSession}
+        aria-disabled={loading || isCheckingSession}
+        className="flex w-full items-center justify-center gap-2 rounded-sm bg-forest px-4 py-3 font-sans text-xs font-semibold uppercase tracking-[0.18em] text-cream transition-colors hover:bg-forest-dark focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold-dark disabled:cursor-not-allowed disabled:opacity-60"
       >
-        {loading ? (
+        {loading || isCheckingSession ? (
           <>
             <Loader2 aria-hidden className="size-4 animate-spin" />
             <span>Verificando…</span>

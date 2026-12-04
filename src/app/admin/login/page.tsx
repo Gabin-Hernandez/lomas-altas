@@ -1,33 +1,16 @@
+import { Suspense } from "react";
 import type { Metadata } from "next";
 import Image from "next/image";
 import Link from "next/link";
-import { redirect } from "next/navigation";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Loader2 } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import LoginForm from "@/components/admin/LoginForm";
-import { getServerSession, sanitizeAdminRedirectPath } from "@/lib/admin/session";
 
 export const metadata: Metadata = {
   title: "Iniciar sesión",
 };
 
-export const dynamic = "force-dynamic";
-
-interface AdminLoginPageProps {
-  searchParams: Promise<{ next?: string; reason?: string }>;
-}
-
-export default async function AdminLoginPage({ searchParams }: AdminLoginPageProps) {
-  const params = await searchParams;
-  const safeNext = sanitizeAdminRedirectPath(params.next);
-  const session = await getServerSession();
-
-  if (session.status === "authenticated" && session.user) {
-    redirect(safeNext);
-  }
-
-  const sessionExpired = params.reason === "expired";
-
+export default function AdminLoginPage() {
   return (
     <div className="flex min-h-screen flex-col bg-cream lg:flex-row">
       {/* Left brand panel */}
@@ -89,7 +72,16 @@ export default async function AdminLoginPage({ searchParams }: AdminLoginPagePro
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <LoginForm nextPath={safeNext} sessionExpired={sessionExpired} />
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center py-8 text-xs text-[#5c4a2c]">
+                  <Loader2 aria-hidden className="mr-2 size-4 animate-spin text-forest" />
+                  Cargando formulario…
+                </div>
+              }
+            >
+              <LoginForm />
+            </Suspense>
           </CardContent>
         </Card>
       </main>

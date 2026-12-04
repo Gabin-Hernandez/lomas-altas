@@ -17,16 +17,23 @@ import {
   Loader2,
   RefreshCw,
   Send,
+  Trash2,
   UploadCloud,
 } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import StatusBadge from "@/components/admin/StatusBadge";
 import {
-  articlesService,
   formatAdminDate,
   generateSlug,
   validateArticleInput,
 } from "@/lib/admin/articles-service";
+import {
+  createArticle,
+  publishArticle,
+  unpublishArticle,
+  updateArticle,
+  type ClientArticleUpdateInput,
+} from "@/lib/pocketbase/articles-client";
 import {
   ARTICLE_CATEGORIES,
   ARTICLE_STATUS_LABELS,
@@ -108,6 +115,9 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
   const [values, setValues] = useState<ArticleFormInput>(() =>
     buildInitialValues(initialArticle)
   );
+  const [persistedValues, setPersistedValues] = useState<ArticleFormInput>(() =>
+    buildInitialValues(initialArticle)
+  );
   const [persistedStatus, setPersistedStatus] = useState<ArticleStatus>(
     initialArticle?.status ?? "draft"
   );
@@ -117,6 +127,7 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
   const [contentTab, setContentTab] = useState<"write" | "preview">("write");
   const [submittingAction, setSubmittingAction] = useState<ArticleStatus | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [removeFeaturedImage, setRemoveFeaturedImage] = useState(false);
   const [localPreviewUrl, setLocalPreviewUrl] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
@@ -179,7 +190,48 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
 
     if (localPreviewUrl) URL.revokeObjectURL(localPreviewUrl);
     setSelectedFile(file);
+    setRemoveFeaturedImage(false);
     setLocalPreviewUrl(URL.createObjectURL(file));
+  };
+
+  const handleRemoveImage = () => {
+    if (isLockedForEditor) return;
+    setFileError(null);
+    if (localPreviewUrl) {
+      URL.revokeObjectURL(localPreviewUrl);
+      setLocalPreviewUrl(null);
+    }
+    setSelectedFile(null);
+    if (values.featuredImage) {
+      setRemoveFeaturedImage(true);
+    }
+  };
+
+  const buildPartialPatch = (candidate: ArticleFormInput): ClientArticleUpdateInput => {
+    const patch: ClientArticleUpdateInput = {};
+    if (candidate.title !== persistedValues.title) patch.title = candidate.title;
+    if (candidate.slug !== persistedValues.slug) patch.slug = candidate.slug;
+    if (candidate.excerpt !== persistedValues.excerpt) patch.excerpt = candidate.excerpt;
+    if (candidate.content !== persistedValues.content) patch.content = candidate.content;
+    if (candidate.contentFormat !== persistedValues.contentFormat) {
+      patch.contentFormat = candidate.contentFormat;
+    }
+    if (candidate.featuredImageAlt !== persistedValues.featuredImageAlt) {
+      patch.featuredImageAlt = candidate.featuredImageAlt;
+    }
+    if (candidate.category !== persistedValues.category) patch.category = candidate.category;
+    if (candidate.author !== persistedValues.author) patch.author = candidate.author;
+    if (candidate.seoTitle !== persistedValues.seoTitle) patch.seoTitle = candidate.seoTitle;
+    if (candidate.seoDescription !== persistedValues.seoDescription) {
+      patch.seoDescription = candidate.seoDescription;
+    }
+    if (JSON.stringify(candidate.tags ?? []) !== JSON.stringify(persistedValues.tags ?? [])) {
+      patch.tags = candidate.tags;
+    }
+    if (isAdmin && candidate.publishedAt !== persistedValues.publishedAt) {
+      patch.publishedAt = candidate.publishedAt;
+    }
+    return patch;
   };
 
   const scrollToFeedback = () => {
@@ -190,15 +242,17 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
     if (submittingAction || isLockedForEditor) return;
 
     const effectiveStatus: ArticleStatus = isAdmin ? targetStatus : "draft";
+    const resolvedPublishedAt =
+      effectiveStatus === "published"
+        ? values.publishedAt || todayIsoDate()
+        : isAdmin
+        ? values.publishedAt
+        : "";
+
     const candidateValues: ArticleFormInput = {
       ...values,
       status: effectiveStatus,
-      publishedAt:
-        effectiveStatus === "published" && !values.publishedAt
-          ? todayIsoDate()
-          : isAdmin
-          ? values.publishedAt
-          : "",
+      publishedAt: resolvedPublishedAt,
     };
 
     setSubmitted(true);
@@ -216,30 +270,98 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
     }
 
     setSubmittingAction(effectiveStatus);
-    const result =
-      mode === "create"
-        ? await articlesService.create(candidateValues, selectedFile)
-        : await articlesService.update(initialArticle?.id ?? "", candidateValues, selectedFile);
+
+    let result;
+    if (mode === "create") {
+      result = await createArticle(candidateValues, { imageFile: selectedFile });
+    } else {
+      const articleId = initialArticle?.id ?? "";
+      const patch = buildPartialPatch(candidateValues);
+      const hasContentOrImageChanges =
+        Object.keys(patch).length > 0 || Boolean(selectedFile) || removeFeaturedImage;
+      const isPublishing = isAdmin && effectiveStatus === "published" && persistedStatus !== "published";
+      const isUnpublishing = isAdmin && effectiveStatus === "draft" && persistedStatus === "published";
+
+      if (isPublishing) {
+        // Save modified fields/image first if any, then invoke explicit publishArticle
+        if (hasContentOrImageChanges) {
+          const { publishedAt: _omitPub, ...contentOnlyPatch } = patch;
+          void _omitPub;
+          if (Object.keys(contentOnlyPatch).length > 0 || selectedFile || removeFeaturedImage) {
+            const preSave = await updateArticle(articleId, contentOnlyPatch, {
+              imageFile: selectedFile,
+              removeFeaturedImage,
+            });
+            if (!preSave.ok) {
+              setSubmittingAction(null);
+              setFeedback({
+                kind: "error",
+                title: "No se pudo completar la operación",
+                message: preSave.message,
+              });
+              scrollToFeedback();
+              return;
+            }
+          }
+        }
+        result = await publishArticle(articleId, resolvedPublishedAt);
+      } else if (isUnpublishing) {
+        if (hasContentOrImageChanges) {
+          const { publishedAt: _omitPub, ...contentOnlyPatch } = patch;
+          void _omitPub;
+          if (Object.keys(contentOnlyPatch).length > 0 || selectedFile || removeFeaturedImage) {
+            const preSave = await updateArticle(articleId, contentOnlyPatch, {
+              imageFile: selectedFile,
+              removeFeaturedImage,
+            });
+            if (!preSave.ok) {
+              setSubmittingAction(null);
+              setFeedback({
+                kind: "error",
+                title: "No se pudo completar la operación",
+                message: preSave.message,
+              });
+              scrollToFeedback();
+              return;
+            }
+          }
+        }
+        result = await unpublishArticle(articleId);
+      } else {
+        result = await updateArticle(articleId, patch, {
+          imageFile: selectedFile,
+          removeFeaturedImage,
+        });
+      }
+    }
+
     setSubmittingAction(null);
 
     if (result.ok) {
-      setValues(buildInitialValues(result.data));
+      const refreshedValues = buildInitialValues(result.data);
+      const statusChanged = result.data.status !== persistedStatus;
+      setValues(refreshedValues);
+      setPersistedValues(refreshedValues);
       setPersistedStatus(result.data.status);
       setSelectedFile(null);
+      setRemoveFeaturedImage(false);
       if (localPreviewUrl) {
         URL.revokeObjectURL(localPreviewUrl);
         setLocalPreviewUrl(null);
       }
+      const staticNote =
+        isAdmin && (result.data.status === "published" || statusChanged)
+          ? " Recuerda reconstruir y desplegar el sitio estático para reflejar el cambio en el blog público."
+          : "";
       setFeedback({
         kind: "success",
         title:
           result.data.status === "published" ? "Artículo publicado" : "Borrador guardado",
-        message: "Los cambios se guardaron correctamente en PocketBase.",
+        message: `Los cambios se guardaron correctamente en PocketBase.${staticNote}`,
       });
       if (mode === "create") {
-        router.replace(`/admin/articulos/${result.data.id}`);
+        router.replace(`/admin/articulos/editar/?id=${encodeURIComponent(result.data.id)}`);
       }
-      router.refresh();
     } else {
       setFeedback({
         kind: "error",
@@ -260,7 +382,7 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
     ? values.content.trim().split(/\s+/).length
     : 0;
 
-  const previewSrc = localPreviewUrl || values.featuredImage;
+  const previewSrc = localPreviewUrl || (removeFeaturedImage ? "" : values.featuredImage);
 
   return (
     <form noValidate onSubmit={handleFormSubmit} className="form-lomas space-y-6">
@@ -793,10 +915,25 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
                   ) : (
                     <>
                       <FileEdit aria-hidden className="size-3.5" />
-                      <span>Guardar borrador</span>
+                      <span>
+                        {isAdmin && persistedStatus === "published"
+                          ? "Despublicar (pasar a borrador)"
+                          : "Guardar borrador"}
+                      </span>
                     </>
                   )}
                 </button>
+
+                {isAdmin && (
+                  <div className="flex items-start gap-2 rounded-sm border border-gold-dark/25 bg-gold-light/15 px-3 py-2.5 text-[11px] leading-relaxed text-[#5c4a2c]">
+                    <Info aria-hidden className="mt-0.5 size-3.5 shrink-0 text-gold-dark" />
+                    <p>
+                      Publicar o despublicar actualiza PocketBase al instante. El blog público
+                      estático no se actualiza automáticamente: requiere reconstruir y desplegar
+                      el sitio para reflejar el cambio.
+                    </p>
+                  </div>
+                )}
               </div>
             </CardContent>
           </Card>
@@ -864,6 +1001,30 @@ export default function ArticleForm({ mode, initialArticle, userRole }: ArticleF
                     <AlertCircle aria-hidden className="size-3.5 shrink-0" />
                     {fileError}
                   </p>
+                )}
+
+                {!isLockedForEditor && previewSrc && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveImage}
+                    className="mt-2.5 inline-flex w-full items-center justify-center gap-1.5 rounded-sm border border-clay/30 px-3 py-2 font-sans text-xs font-medium text-clay transition-colors hover:bg-clay hover:text-white"
+                  >
+                    <Trash2 aria-hidden className="size-3.5" />
+                    <span>Retirar imagen destacada</span>
+                  </button>
+                )}
+
+                {!isLockedForEditor && removeFeaturedImage && values.featuredImage && (
+                  <div className="mt-2 flex items-center justify-between gap-2 rounded-sm border border-gold-dark/30 bg-gold-light/20 px-3 py-2 text-[11px] text-forest">
+                    <span>La imagen se retirará al guardar.</span>
+                    <button
+                      type="button"
+                      onClick={() => setRemoveFeaturedImage(false)}
+                      className="font-semibold underline underline-offset-2"
+                    >
+                      Deshacer
+                    </button>
+                  </div>
                 )}
               </div>
 

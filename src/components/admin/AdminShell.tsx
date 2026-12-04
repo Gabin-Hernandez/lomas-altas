@@ -16,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { authService } from "@/lib/admin/auth";
+import { useAdminAuth } from "@/components/admin/AdminAuthProvider";
 import { ROLE_LABELS } from "@/lib/admin/permissions";
 import type { AdminUser } from "@/lib/admin/types";
 
@@ -87,8 +87,10 @@ interface AdminShellProps {
 }
 
 export default function AdminShell({ user, children }: AdminShellProps) {
-  const pathname = usePathname() ?? "/admin/dashboard";
+  const rawPathname = usePathname() ?? "/admin/dashboard";
+  const pathname = rawPathname.replace(/\/+$/, "") || "/admin";
   const router = useRouter();
+  const { signOut } = useAdminAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
@@ -108,18 +110,12 @@ export default function AdminShell({ user, children }: AdminShellProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [sidebarOpen]);
 
-  const handleSignOutClick = async () => {
+  const handleSignOutClick = () => {
     if (signingOut) return;
     setSigningOut(true);
     setSessionNotice(null);
-    const result = await authService.signOut();
-    if (!result.ok) {
-      setSigningOut(false);
-      setSessionNotice(result.message);
-      return;
-    }
+    signOut();
     router.replace("/admin/login");
-    router.refresh();
   };
 
   const sidebarContent = (

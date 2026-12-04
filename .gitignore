@@ -19,6 +19,8 @@
 
 # production
 /build
+/dist
+/.static-build-stash
 
 # misc
 .DS_Store

@@ -3,7 +3,6 @@
 import { useEffect, useMemo, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import {
   ChevronDown,
   ChevronLeft,
@@ -17,7 +16,8 @@ import {
 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import StatusBadge from "@/components/admin/StatusBadge";
-import { articlesService, formatAdminDate } from "@/lib/admin/articles-service";
+import { formatAdminDate } from "@/lib/admin/articles-service";
+import { clientArticlesService } from "@/lib/pocketbase/articles-client";
 import {
   ARTICLE_CATEGORIES,
   type AdminRole,
@@ -28,6 +28,7 @@ import {
 interface ArticlesTableViewProps {
   initialArticles: Article[];
   userRole: AdminRole;
+  onArticleDeleted?: (id: string) => void;
 }
 
 const PAGE_SIZE = 5;
@@ -35,8 +36,8 @@ const PAGE_SIZE = 5;
 export default function ArticlesTableView({
   initialArticles,
   userRole,
+  onArticleDeleted,
 }: ArticlesTableViewProps) {
-  const router = useRouter();
   const [deletedIds, setDeletedIds] = useState<string[]>([]);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<ArticleStatus | "all">("all");
@@ -94,7 +95,7 @@ export default function ArticlesTableView({
 
     setDeletingId(article.id);
     setActionError(null);
-    const result = await articlesService.delete(article.id);
+    const result = await clientArticlesService.delete(article.id);
     setDeletingId(null);
 
     if (!result.ok) {
@@ -103,10 +104,10 @@ export default function ArticlesTableView({
     }
 
     setDeletedIds((prev) => [...prev, article.id]);
+    onArticleDeleted?.(article.id);
     if (previewArticle?.id === article.id) {
       setPreviewArticle(null);
     }
-    router.refresh();
   };
 
   return (
@@ -289,12 +290,18 @@ export default function ArticlesTableView({
                             )}
                           </div>
                           <div className="min-w-0 max-w-md">
-                            <Link
-                              href={`/admin/articulos/${article.id}`}
-                              className="line-clamp-1 font-medium text-forest hover:underline"
-                            >
-                              {article.title}
-                            </Link>
+                            {userRole === "admin" || article.status === "draft" ? (
+                              <Link
+                                href={`/admin/articulos/editar/?id=${encodeURIComponent(article.id)}`}
+                                className="line-clamp-1 font-medium text-forest hover:underline"
+                              >
+                                {article.title}
+                              </Link>
+                            ) : (
+                              <span className="line-clamp-1 font-medium text-forest">
+                                {article.title}
+                              </span>
+                            )}
                             <p className="mt-0.5 truncate text-xs text-[#5c4a2c]/80">
                               /blog/{article.slug}
                               {article.author ? ` · ${article.author}` : ""}
@@ -326,13 +333,15 @@ export default function ArticlesTableView({
                             <Eye aria-hidden className="size-3.5" />
                             Consultar
                           </button>
-                          <Link
-                            href={`/admin/articulos/${article.id}`}
-                            className="inline-flex items-center gap-1.5 rounded-sm bg-forest px-2.5 py-1.5 text-xs font-medium text-cream transition-colors hover:bg-forest-dark"
-                          >
-                            <Pencil aria-hidden className="size-3.5" />
-                            Editar
-                          </Link>
+                          {(userRole === "admin" || article.status === "draft") && (
+                            <Link
+                              href={`/admin/articulos/editar/?id=${encodeURIComponent(article.id)}`}
+                              className="inline-flex items-center gap-1.5 rounded-sm bg-forest px-2.5 py-1.5 text-xs font-medium text-cream transition-colors hover:bg-forest-dark"
+                            >
+                              <Pencil aria-hidden className="size-3.5" />
+                              Editar
+                            </Link>
+                          )}
                           {userRole === "admin" && (
                             <button
                               type="button"
@@ -375,12 +384,18 @@ export default function ArticlesTableView({
                     </div>
                     <div className="min-w-0 flex-1">
                       <StatusBadge status={article.status} />
-                      <Link
-                        href={`/admin/articulos/${article.id}`}
-                        className="mt-1.5 block font-sans text-sm font-medium leading-snug text-forest hover:underline"
-                      >
-                        {article.title}
-                      </Link>
+                      {userRole === "admin" || article.status === "draft" ? (
+                        <Link
+                          href={`/admin/articulos/editar/?id=${encodeURIComponent(article.id)}`}
+                          className="mt-1.5 block font-sans text-sm font-medium leading-snug text-forest hover:underline"
+                        >
+                          {article.title}
+                        </Link>
+                      ) : (
+                        <span className="mt-1.5 block font-sans text-sm font-medium leading-snug text-forest">
+                          {article.title}
+                        </span>
+                      )}
                       <p className="mt-1 text-xs text-[#5c4a2c]">
                         {article.category || "Sin categoría"} · Actualizado{" "}
                         {formatAdminDate(article.updatedAt)}
@@ -396,13 +411,15 @@ export default function ArticlesTableView({
                       <Eye aria-hidden className="size-3.5" />
                       Consultar
                     </button>
-                    <Link
-                      href={`/admin/articulos/${article.id}`}
-                      className="flex flex-1 items-center justify-center gap-1.5 rounded-sm bg-forest px-3 py-2 text-xs font-medium text-cream hover:bg-forest-dark"
-                    >
-                      <Pencil aria-hidden className="size-3.5" />
-                      Editar
-                    </Link>
+                    {(userRole === "admin" || article.status === "draft") && (
+                      <Link
+                        href={`/admin/articulos/editar/?id=${encodeURIComponent(article.id)}`}
+                        className="flex flex-1 items-center justify-center gap-1.5 rounded-sm bg-forest px-3 py-2 text-xs font-medium text-cream hover:bg-forest-dark"
+                      >
+                        <Pencil aria-hidden className="size-3.5" />
+                        Editar
+                      </Link>
+                    )}
                     {userRole === "admin" && (
                       <button
                         type="button"
@@ -535,13 +552,15 @@ export default function ArticlesTableView({
               >
                 Cerrar
               </button>
-              <Link
-                href={`/admin/articulos/${previewArticle.id}`}
-                className="inline-flex items-center gap-1.5 rounded-sm bg-forest px-4 py-2 font-sans text-xs font-medium text-cream hover:bg-forest-dark"
-              >
-                <Pencil aria-hidden className="size-3.5" />
-                Editar artículo
-              </Link>
+              {(userRole === "admin" || previewArticle.status === "draft") && (
+                <Link
+                  href={`/admin/articulos/editar/?id=${encodeURIComponent(previewArticle.id)}`}
+                  className="inline-flex items-center gap-1.5 rounded-sm bg-forest px-4 py-2 font-sans text-xs font-medium text-cream hover:bg-forest-dark"
+                >
+                  <Pencil aria-hidden className="size-3.5" />
+                  Editar artículo
+                </Link>
+              )}
             </div>
           </div>
         </div>

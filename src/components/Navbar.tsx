@@ -11,6 +11,7 @@ const navLinks = [
   { label: "Espacios", href: "/espacios" },
   { label: "Amenidades", href: "/#amenidades" },
   { label: "Galería", href: "/galeria" },
+  { label: "Blog", href: "/blog" },
   { label: "Contacto", href: "/contacto" },
 ];
 
@@ -68,7 +69,9 @@ export default function Navbar() {
           <div className="flex-1 h-px bg-gold/40" />
           <nav className="flex items-center gap-6 whitespace-nowrap">
             {navLinks.map((link, index) => {
-              const isActive = pathname === link.href;
+              const isActive =
+                pathname === link.href ||
+                (link.href === "/blog" && pathname.startsWith("/blog/"));
               return (
                 <span key={link.href} className="flex items-center gap-6">
                   <Link
@@ -128,7 +131,9 @@ export default function Navbar() {
       >
         <nav className="bg-[#0b3e25]/95 backdrop-blur-md px-6 pb-6 pt-2 flex flex-col items-center gap-4">
           {navLinks.map((link) => {
-            const isActive = pathname === link.href;
+            const isActive =
+              pathname === link.href ||
+              (link.href === "/blog" && pathname.startsWith("/blog/"));
             return (
               <Link
                 key={link.href}

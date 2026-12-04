@@ -3,6 +3,13 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   images: {
     qualities: [75, 80, 90, 100],
+    remotePatterns: [
+      {
+        protocol: "https",
+        hostname: "lomas-residencial.com",
+        pathname: "/api/files/**",
+      },
+    ],
   },
   async rewrites() {
     return [

@@ -20,6 +20,32 @@ const imageRewrites: NonNullable<NextConfig["rewrites"]> = async () => [
   },
 ];
 
+const HTML_CACHE_CONTROL =
+  "public, max-age=0, s-maxage=60, stale-while-revalidate=300";
+
+const standaloneHtmlRoutes = [
+  "/",
+  "/espacios/",
+  "/espacios/:slug/",
+  "/galeria/",
+  "/contacto/",
+  "/blog/",
+  "/blog/:slug/",
+  "/admin/",
+  "/admin/:path*",
+] as const;
+
+const standaloneHeaders: NonNullable<NextConfig["headers"]> = async () =>
+  standaloneHtmlRoutes.map((source) => ({
+    source,
+    headers: [
+      {
+        key: "Cache-Control",
+        value: HTML_CACHE_CONTROL,
+      },
+    ],
+  }));
+
 const nextConfig: NextConfig = isStaticExport
   ? {
       output: "export",
@@ -38,6 +64,7 @@ const nextConfig: NextConfig = isStaticExport
           qualities: [75, 80, 90, 100],
         },
         rewrites: imageRewrites,
+        headers: standaloneHeaders,
       }
     : {
         images: {

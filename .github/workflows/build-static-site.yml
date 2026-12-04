@@ -1,0 +1,184 @@
+name: Build Static Site (Hostinger)
+
+on:
+  workflow_dispatch:
+    inputs:
+      site_url:
+        description: "URL pública opcional para NEXT_PUBLIC_SITE_URL (ej. https://lomas-residencial.com). Dejar vacío para usar vars.NEXT_PUBLIC_SITE_URL."
+        required: false
+        default: ""
+        type: string
+
+# Principio de mínimo privilegio para repositorio público
+permissions:
+  contents: read
+
+concurrency:
+  group: build-static-site
+  cancel-in-progress: false
+
+jobs:
+  build-static:
+    name: Build & Validate Static Artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      POCKETBASE_URL: ${{ vars.POCKETBASE_URL || 'https://lomas-residencial.com' }}
+      NEXT_PUBLIC_POCKETBASE_URL: ${{ vars.NEXT_PUBLIC_POCKETBASE_URL || 'https://lomas-residencial.com' }}
+      NEXT_PUBLIC_SITE_URL: ${{ inputs.site_url || vars.NEXT_PUBLIC_SITE_URL || '' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 (LTS)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies (reproducible lockfile)
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npx tsc --noEmit
+
+      - name: Verify PocketBase availability (read-only health check)
+        run: |
+          if ! curl -fsS --max-time 15 "${POCKETBASE_URL%/}/api/health" > /dev/null; then
+            echo "::error::PocketBase no respondió en /api/health. Se aborta el build para evitar generar un blog vacío o con datos ficticios."
+            exit 1
+          fi
+          echo "PocketBase health check: OK"
+
+      - name: Build static site (dist/)
+        run: npm run build:static
+
+      - name: Validate generated dist/ artifact
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+
+            async function main() {
+              const dist = path.resolve("dist");
+              const pbBase = (process.env.POCKETBASE_URL || "").replace(/\/+$/, "");
+
+              const assert = (cond, msg) => {
+                if (!cond) {
+                  console.error("VALIDATION FAILED:", msg);
+                  process.exit(1);
+                }
+              };
+
+              // 1. Core static files and .htaccess
+              const requiredFiles = [
+                "index.html",
+                "404.html",
+                ".htaccess",
+                "blog/index.html",
+                "admin/index.html",
+                "admin/login/index.html",
+                "admin/dashboard/index.html",
+                "admin/articulos/index.html",
+                "admin/articulos/nuevo/index.html",
+                "admin/articulos/editar/index.html",
+              ];
+              for (const rel of requiredFiles) {
+                assert(fs.existsSync(path.join(dist, rel)), `Falta archivo requerido: dist/${rel}`);
+              }
+
+              // 2. Forbidden server/API/legacy paths
+              assert(!fs.existsSync(path.join(dist, "api")), "No debe existir dist/api en el paquete estático");
+              assert(!fs.existsSync(path.join(dist, "admin/articulos/[id]")), "No debe existir ruta dinámica dist/admin/articulos/[id]");
+
+              // 3. Cross-check published articles against PocketBase public API (read-only)
+              const res = await fetch(`${pbBase}/api/collections/articles/records?perPage=200`);
+              assert(res.ok, `No se pudo consultar artículos públicos en PocketBase (HTTP ${res.status})`);
+              const json = await res.json();
+              const expectedPublished = (json.items || []).filter(
+                (a) => a.status === "published" && Boolean(a.publishedAt)
+              );
+              assert(expectedPublished.length > 0, "PocketBase devolvió 0 artículos publicados; abortando.");
+
+              const expectedSlugs = new Set(expectedPublished.map((a) => a.slug));
+              const generatedBlogDirs = fs
+                .readdirSync(path.join(dist, "blog"), { withFileTypes: true })
+                .filter((d) => d.isDirectory())
+                .map((d) => d.name);
+
+              assert(
+                generatedBlogDirs.length === expectedSlugs.size,
+                `Discrepancia en cantidad de artículos: esperados ${expectedSlugs.size}, generados ${generatedBlogDirs.length}`
+              );
+
+              for (const slug of expectedSlugs) {
+                const artHtmlPath = path.join(dist, "blog", slug, "index.html");
+                assert(fs.existsSync(artHtmlPath), `Falta HTML del artículo publicado: dist/blog/${slug}/index.html`);
+                const artHtml = fs.readFileSync(artHtmlPath, "utf8");
+                assert(!artHtml.includes("127.0.0.1:809"), `Referencia local indebida en dist/blog/${slug}/index.html`);
+                assert(
+                  artHtml.includes(`${pbBase}/api/files/`),
+                  `No se encontró referencia pública a imágenes de PocketBase en dist/blog/${slug}/index.html`
+                );
+              }
+
+              for (const dir of generatedBlogDirs) {
+                assert(expectedSlugs.has(dir), `Se generó un slug no publicado en dist/blog/${dir}`);
+              }
+
+              const blogIndexHtml = fs.readFileSync(path.join(dist, "blog/index.html"), "utf8");
+              const cardCount = (blogIndexHtml.match(/<article\b/g) || []).length;
+              assert(
+                cardCount === expectedSlugs.size,
+                `dist/blog/index.html contiene ${cardCount} <article>, esperados ${expectedSlugs.size}`
+              );
+
+              // 4. Hygiene & security scan across dist/
+              const walk = (dir) => {
+                for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                  const full = path.join(dir, entry.name);
+                  if (entry.isDirectory()) {
+                    walk(full);
+                  } else {
+                    assert(!entry.name.startsWith(".env"), `Archivo .env prohibido en dist: ${full}`);
+                    assert(entry.name !== ".DS_Store", `Archivo .DS_Store residual en dist: ${full}`);
+                    if (entry.name.endsWith(".html")) {
+                      const html = fs.readFileSync(full, "utf8");
+                      assert(!html.includes("eyJhbGci"), `Posible token JWT detectado en ${full}`);
+                    }
+                    if (entry.name.endsWith(".js")) {
+                      const js = fs.readFileSync(full, "utf8");
+                      assert(!/127\.0\.0\.1:809\d/.test(js), `URL local de PocketBase detectada en chunk ${full}`);
+                    }
+                  }
+                }
+              };
+              walk(dist);
+
+              console.log(
+                JSON.stringify({
+                  status: "VALIDATED",
+                  publishedArticles: expectedSlugs.size,
+                  adminRoutes: 6,
+                  htaccessPresent: true,
+                  apiAbsent: true,
+                })
+              );
+            }
+
+            main().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          '
+
+      - name: Upload static site artifact (dist/)
+        uses: actions/upload-artifact@v4
+        with:
+          name: lomas-altas-dist-${{ github.run_number }}
+          path: dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,395 @@
+name: Deploy Production (Hostinger Standalone)
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Motivo del despliegue (registro de auditoría)"
+        required: false
+        default: "manual-deploy"
+        type: string
+
+# Principio de mínimo privilegio para repositorio público
+permissions:
+  contents: read
+
+# Serializa despliegues sin cancelar uno que ya está en ejecución
+concurrency:
+  group: deploy-hostinger-production
+  cancel-in-progress: false
+
+jobs:
+  deploy-production:
+    name: Build Standalone & Deploy to Hostinger
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: production
+      url: https://lomas-residencial.com/
+    timeout-minutes: 20
+
+    env:
+      POCKETBASE_URL: ${{ vars.POCKETBASE_URL || 'https://lomas-residencial.com' }}
+      NEXT_PUBLIC_POCKETBASE_URL: ${{ vars.NEXT_PUBLIC_POCKETBASE_URL || 'https://lomas-residencial.com' }}
+      NEXT_PUBLIC_SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL || 'https://lomas-residencial.com' }}
+      HBUILDS_BASE: /home/u150928174/domains/lomas-residencial.com/hbuilds
+
+    steps:
+      - name: Verify required production SSH secrets
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_PORT: ${{ secrets.HOSTINGER_PORT }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          HOSTINGER_SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+          HOSTINGER_KNOWN_HOSTS: ${{ secrets.HOSTINGER_KNOWN_HOSTS }}
+        run: |
+          missing=0
+          for var in HOSTINGER_HOST HOSTINGER_PORT HOSTINGER_USER HOSTINGER_SSH_KEY HOSTINGER_KNOWN_HOSTS; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Falta el secreto requerido en el environment 'production': ${var}"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Configura los secretos SSH en Settings -> Environments -> production antes de desplegar."
+            exit 1
+          fi
+          echo "Secretos SSH requeridos verificados (presentes y no vacíos)."
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22 (LTS)
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies (reproducible lockfile)
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npx tsc --noEmit
+
+      - name: Verify PocketBase availability (read-only health check)
+        run: |
+          if ! curl -fsS --max-time 15 "${POCKETBASE_URL%/}/api/health" > /dev/null; then
+            echo "::error::PocketBase no respondió en /api/health. Se aborta el despliegue para evitar publicar un blog vacío."
+            exit 1
+          fi
+          echo "PocketBase health check: OK"
+
+      - name: Build & validate standalone artifact
+        run: npm run build:standalone
+
+      - name: Independent verification of standalone-dist/nodejs
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+
+            const root = path.resolve("standalone-dist/nodejs");
+            const assert = (cond, msg) => {
+              if (!cond) {
+                console.error("STANDALONE VERIFICATION FAILED:", msg);
+                process.exit(1);
+              }
+            };
+
+            for (const rel of [
+              "server.js",
+              "package.json",
+              "node_modules",
+              ".next",
+              ".next/BUILD_ID",
+              ".next/server",
+              ".next/static",
+              "public",
+              "tmp",
+            ]) {
+              assert(fs.existsSync(path.join(root, rel)), `Falta ${rel} en standalone-dist/nodejs/`);
+            }
+
+            assert(!fs.existsSync(path.join(root, "standalone")), "Anidamiento inválido standalone-dist/nodejs/standalone/");
+            assert(!fs.existsSync(path.resolve(".standalone-build-stash")), "Quedó un directorio residual .standalone-build-stash/");
+
+            const walk = (dir) => {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                assert(!entry.name.startsWith(".env"), `Archivo .env prohibido en artefacto: ${full}`);
+                assert(entry.name !== "preload-timestamp.js", `preload-timestamp.js no debe viajar en el release: ${full}`);
+                assert(entry.name !== ".DS_Store", `Archivo .DS_Store residual: ${full}`);
+                if (entry.isDirectory()) walk(full);
+              }
+            };
+            walk(root);
+            console.log("Independent standalone artifact verification: OK");
+          '
+
+      - name: Setup strict SSH client
+        env:
+          HOSTINGER_SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+          HOSTINGER_KNOWN_HOSTS: ${{ secrets.HOSTINGER_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$HOSTINGER_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$HOSTINGER_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Pre-flight check on Hostinger (read-only)
+        id: preflight
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_PORT: ${{ secrets.HOSTINGER_PORT }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          RELEASE_ID="gha-${GITHUB_RUN_ID}-${SHORT_SHA}"
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+
+          SSH_OPTS=(-i ~/.ssh/deploy_key -p "$HOSTINGER_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=20)
+
+          PREFLIGHT_OUT=$(ssh "${SSH_OPTS[@]}" "${HOSTINGER_USER}@${HOSTINGER_HOST}" \
+            "HBUILDS='${HBUILDS_BASE}' RELEASE_ID='${RELEASE_ID}' bash -s" <<'EOF'
+          set -euo pipefail
+
+          test -d "$HBUILDS" || { echo "ERROR: No existe $HBUILDS" >&2; exit 1; }
+          test -L "$HBUILDS/current" || { echo "ERROR: $HBUILDS/current no es un enlace simbólico" >&2; exit 1; }
+          test -d "$HBUILDS/versions" || { echo "ERROR: No existe $HBUILDS/versions" >&2; exit 1; }
+          test -f "$HBUILDS/config/preload-timestamp.js" || { echo "ERROR: Falta $HBUILDS/config/preload-timestamp.js" >&2; exit 1; }
+          test -f "/home/u150928174/domains/lomas-residencial.com/public_html/.htaccess" || { echo "ERROR: Falta public_html/.htaccess" >&2; exit 1; }
+
+          PREV_REL=$(readlink "$HBUILDS/current")
+          PREV_ABS=$(readlink -f "$HBUILDS/current")
+          test -d "$PREV_ABS/nodejs" || { echo "ERROR: El destino actual ($PREV_ABS/nodejs) no es válido" >&2; exit 1; }
+
+          if [ -e "$HBUILDS/versions/$RELEASE_ID" ]; then
+            echo "ERROR: El release $RELEASE_ID ya existe en Hostinger" >&2
+            exit 1
+          fi
+
+          DEV_CUR=$(stat -c '%d' "$HBUILDS")
+          DEV_VER=$(stat -c '%d' "$HBUILDS/versions")
+          if [ "$DEV_CUR" != "$DEV_VER" ]; then
+            echo "ERROR: hbuilds y hbuilds/versions no están en el mismo filesystem" >&2
+            exit 1
+          fi
+
+          echo "PREV_REL=${PREV_REL}"
+          echo "PREV_ABS=${PREV_ABS}"
+          EOF
+          )
+
+          PREV_REL=$(printf '%s\n' "$PREFLIGHT_OUT" | sed -n 's/^PREV_REL=//p')
+          PREV_ABS=$(printf '%s\n' "$PREFLIGHT_OUT" | sed -n 's/^PREV_ABS=//p')
+
+          if [ -z "$PREV_REL" ] || [ -z "$PREV_ABS" ]; then
+            echo "::error::No se pudo determinar el destino actual de hbuilds/current."
+            exit 1
+          fi
+
+          echo "prev_rel=${PREV_REL}" >> "$GITHUB_OUTPUT"
+          echo "prev_abs=${PREV_ABS}" >> "$GITHUB_OUTPUT"
+          echo "Pre-flight OK. Release: ${RELEASE_ID} | Versión activa previa: ${PREV_REL}"
+
+      - name: Upload standalone release to Hostinger
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_PORT: ${{ secrets.HOSTINGER_PORT }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          RELEASE_ID: ${{ steps.preflight.outputs.release_id }}
+        run: |
+          SSH_CMD="ssh -i ~/.ssh/deploy_key -p ${HOSTINGER_PORT} -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=20"
+          REMOTE_NODEJS="${HBUILDS_BASE}/versions/${RELEASE_ID}/nodejs"
+
+          $SSH_CMD "${HOSTINGER_USER}@${HOSTINGER_HOST}" "mkdir -p '${REMOTE_NODEJS}/tmp'"
+
+          rsync -az --stats \
+            --exclude='.env' \
+            --exclude='.env.*' \
+            --exclude='.DS_Store' \
+            --exclude='preload-timestamp.js' \
+            --exclude='*.log' \
+            --exclude='*.zip' \
+            --exclude='*.bak' \
+            -e "$SSH_CMD" \
+            standalone-dist/nodejs/ \
+            "${HOSTINGER_USER}@${HOSTINGER_HOST}:${REMOTE_NODEJS}/"
+
+      - name: Verify uploaded release integrity on Hostinger
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_PORT: ${{ secrets.HOSTINGER_PORT }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          RELEASE_ID: ${{ steps.preflight.outputs.release_id }}
+          PREV_ABS: ${{ steps.preflight.outputs.prev_abs }}
+        run: |
+          SSH_OPTS=(-i ~/.ssh/deploy_key -p "$HOSTINGER_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=20)
+          ssh "${SSH_OPTS[@]}" "${HOSTINGER_USER}@${HOSTINGER_HOST}" \
+            "HBUILDS='${HBUILDS_BASE}' RELEASE_ID='${RELEASE_ID}' PREV_ABS='${PREV_ABS}' bash -s" <<'EOF'
+          set -euo pipefail
+          NEW_NODEJS="$HBUILDS/versions/$RELEASE_ID/nodejs"
+
+          test -f "$NEW_NODEJS/server.js"
+          test -f "$NEW_NODEJS/package.json"
+          test -d "$NEW_NODEJS/node_modules"
+          test -f "$NEW_NODEJS/.next/BUILD_ID"
+          test -d "$NEW_NODEJS/.next/server"
+          test -d "$NEW_NODEJS/.next/static"
+          test -d "$NEW_NODEJS/public"
+          mkdir -p "$NEW_NODEJS/tmp"
+          test -d "$PREV_ABS/nodejs"
+
+          # Verify no forbidden files reached the remote release
+          BAD_FILES=$(find "$NEW_NODEJS" \( -name '.env' -o -name '.env.*' -o -name 'preload-timestamp.js' -o -name '.DS_Store' \) -print)
+          if [ -n "$BAD_FILES" ]; then
+            echo "ERROR: Archivos prohibidos detectados en release remoto:" >&2
+            printf '%s\n' "$BAD_FILES" >&2
+            exit 1
+          fi
+
+          echo "Remote release integrity verified: $NEW_NODEJS"
+          EOF
+
+      - name: Atomic activation, Passenger restart, smoke tests & auto-rollback
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_PORT: ${{ secrets.HOSTINGER_PORT }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          RELEASE_ID: ${{ steps.preflight.outputs.release_id }}
+          PREV_REL: ${{ steps.preflight.outputs.prev_rel }}
+          SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL || 'https://lomas-residencial.com' }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS=(-i ~/.ssh/deploy_key -p "$HOSTINGER_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=20)
+          BASE="${SITE_URL%/}"
+
+          rollback() {
+            echo "::error::Smoke tests fallaron. Ejecutando rollback automático hacia ${PREV_REL}..."
+            ssh "${SSH_OPTS[@]}" "${HOSTINGER_USER}@${HOSTINGER_HOST}" \
+              "HBUILDS='${HBUILDS_BASE}' PREV_REL='${PREV_REL}' bash -s" <<'RB_EOF'
+            set -euo pipefail
+            echo "=== Últimos logs antes de rollback ==="
+            if [ -d "$HBUILDS/logs" ]; then
+              ls -lt "$HBUILDS/logs" | head -n 10 || true
+              for f in $(ls -t "$HBUILDS/logs"/*.log 2>/dev/null | head -n 2); do
+                echo "--- $f ---"
+                tail -n 30 "$f" || true
+              done
+            fi
+            ln -sfn "$PREV_REL" "$HBUILDS/.current.rollback"
+            mv -Tf "$HBUILDS/.current.rollback" "$HBUILDS/current"
+            mkdir -p "$HBUILDS/current/nodejs/tmp"
+            touch "$HBUILDS/current/nodejs/tmp/restart.txt"
+            echo "Rollback aplicado: hbuilds/current -> $(readlink "$HBUILDS/current")"
+          RB_EOF
+
+            sleep 5
+            RB_CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "${BASE}/" || echo "000")
+            echo "Verificación post-rollback GET ${BASE}/ -> HTTP ${RB_CODE}"
+          }
+
+          # 1. Atomic symlink swap + Passenger restart
+          ssh "${SSH_OPTS[@]}" "${HOSTINGER_USER}@${HOSTINGER_HOST}" \
+            "HBUILDS='${HBUILDS_BASE}' RELEASE_ID='${RELEASE_ID}' bash -s" <<'ACT_EOF'
+          set -euo pipefail
+          ln -sfn "versions/$RELEASE_ID" "$HBUILDS/.current.next"
+          mv -Tf "$HBUILDS/.current.next" "$HBUILDS/current"
+          ACTIVE=$(readlink "$HBUILDS/current")
+          if [ "$ACTIVE" != "versions/$RELEASE_ID" ]; then
+            echo "ERROR: Activación atómica no coincide: $ACTIVE" >&2
+            exit 1
+          fi
+          mkdir -p "$HBUILDS/current/nodejs/tmp"
+          touch "$HBUILDS/current/nodejs/tmp/restart.txt"
+          echo "Activación atómica completada: hbuilds/current -> $ACTIVE"
+          ACT_EOF
+
+          # 2. Wait for Passenger cold start (up to 30s)
+          sleep 4
+          READY=0
+          for i in 1 2 3 4 5 6; do
+            CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "${BASE}/" || echo "000")
+            echo "Intento arranque ${i}/6: GET ${BASE}/ -> HTTP ${CODE}"
+            if [ "$CODE" = "200" ]; then
+              READY=1
+              break
+            fi
+            sleep 4
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            rollback
+            exit 1
+          fi
+
+          # 3. Full production smoke tests (read-only)
+          if ! BASE="$BASE" POCKETBASE_URL="$POCKETBASE_URL" node -e '
+            const base = process.env.BASE.replace(/\/+$/, "");
+            const pbBase = process.env.POCKETBASE_URL.replace(/\/+$/, "");
+
+            async function check(urlPath, { expectStatus = 200, contains = [], notContains = [] } = {}) {
+              const res = await fetch(`${base}${urlPath}`, { redirect: "manual" });
+              const body = await res.text();
+              if (res.status !== expectStatus) {
+                throw new Error(`GET ${urlPath} devolvió HTTP ${res.status} (esperado ${expectStatus})`);
+              }
+              for (const needle of contains) {
+                if (!body.includes(needle)) {
+                  throw new Error(`GET ${urlPath} no contiene "${needle}"`);
+                }
+              }
+              for (const forbidden of notContains) {
+                if (body.includes(forbidden)) {
+                  throw new Error(`GET ${urlPath} contiene cadena prohibida "${forbidden}"`);
+                }
+              }
+              console.log(`SMOKE OK: ${res.status} ${urlPath} (${body.length} bytes)`);
+            }
+
+            async function main() {
+              // Fetch one real published article slug from PocketBase (read-only)
+              const filter = encodeURIComponent("status = '\''published'\'' && publishedAt != '\'''\''");
+              const pbRes = await fetch(`${pbBase}/api/collections/articles/records?perPage=50&filter=${filter}&fields=slug`);
+              if (!pbRes.ok) throw new Error(`PocketBase articles query failed: HTTP ${pbRes.status}`);
+              const pbData = await pbRes.json();
+              const publishedSlugs = (pbData.items || []).map((i) => i.slug).filter(Boolean);
+              if (publishedSlugs.length === 0) throw new Error("PocketBase devolvió 0 artículos publicados");
+              const sampleSlug = publishedSlugs[0];
+
+              await check("/", { expectStatus: 200, contains: ["Lomas Altas"], notContains: ["localhost:3000"] });
+              await check("/espacios/", { expectStatus: 200, notContains: ["localhost:3000"] });
+              await check("/galeria/", { expectStatus: 200, notContains: ["localhost:3000"] });
+              await check("/blog/", { expectStatus: 200, contains: [`/blog/${sampleSlug}/`], notContains: ["localhost:3000"] });
+              await check(`/blog/${sampleSlug}/`, { expectStatus: 200, contains: [base], notContains: ["localhost:3000"] });
+              await check("/admin/login/", { expectStatus: 200, notContains: ["localhost:3000"] });
+              await check("/admin/dashboard/", { expectStatus: 200, notContains: ["localhost:3000"] });
+              await check("/robots.txt", { expectStatus: 200, contains: ["Disallow: /admin/", "Disallow: /_/"] });
+              await check("/sitemap.xml", { expectStatus: 200, contains: [`${base}/blog/${sampleSlug}/`], notContains: ["/admin/", "localhost:3000"] });
+
+              // Verify public image rewrite loads
+              const imgRes = await fetch(`${base}/images/Amenidades/terralago-vista-aerea.jpg`, { method: "HEAD", redirect: "manual" });
+              if (imgRes.status !== 200) throw new Error(`HEAD /images/Amenidades/terralago-vista-aerea.jpg -> HTTP ${imgRes.status}`);
+              console.log(`SMOKE OK: ${imgRes.status} /images/Amenidades/terralago-vista-aerea.jpg`);
+
+              // Verify PocketBase routing through Hostinger remains intact
+              await check("/api/health", { expectStatus: 200, contains: ["API is healthy"] });
+              await check("/_/", { expectStatus: 200 });
+
+              console.log(`ALL SMOKE TESTS PASSED (${publishedSlugs.length} published articles verified)`);
+            }
+
+            main().catch((err) => {
+              console.error("SMOKE TEST FAILED:", err.message);
+              process.exit(1);
+            });
+          '; then
+            rollback
+            exit 1
+          fi
+
+      - name: Cleanup SSH material
+        if: always()
+        run: rm -rf ~/.ssh/deploy_key ~/.ssh/known_hosts

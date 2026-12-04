@@ -1,5 +1,5 @@
 import type PocketBase from "pocketbase";
-import type { ClientResponseError, RecordModel } from "pocketbase";
+import { ClientResponseError, type RecordModel } from "pocketbase";
 import { createServerPocketBase, getPocketBaseUrl } from "@/lib/pocketbase/server";
 import type {
   AdminUser,
@@ -249,47 +249,47 @@ export async function pbGetPublishedArticles(query?: {
   const page = Math.max(1, query?.page ?? 1);
   const pageSize = Math.max(1, Math.min(50, query?.pageSize ?? 12));
 
-  try {
-    const pb = createServerPocketBase();
-    const category = query?.category?.trim();
-    const filter =
-      category && category !== "all"
-        ? pb.filter('status = "published" && publishedAt != "" && category = {:category}', {
-            category,
-          })
-        : 'status = "published" && publishedAt != ""';
+  const pb = createServerPocketBase();
+  const category = query?.category?.trim();
+  const filter =
+    category && category !== "all"
+      ? pb.filter('status = "published" && publishedAt != "" && category = {:category}', {
+          category,
+        })
+      : 'status = "published" && publishedAt != ""';
 
-    const list = await pb.collection("articles").getList(page, pageSize, {
-      filter,
-      sort: "-publishedAt",
-    });
+  const list = await pb.collection("articles").getList(page, pageSize, {
+    filter,
+    sort: "-publishedAt",
+  });
 
-    return {
-      items: list.items.map(mapPocketBaseRecordToArticle),
-      total: list.totalItems,
-      page: list.page,
-      pageSize: list.perPage,
-      totalPages: Math.max(1, list.totalPages),
-    };
-  } catch {
-    return { items: [], total: 0, page, pageSize, totalPages: 1 };
-  }
+  return {
+    items: list.items.map(mapPocketBaseRecordToArticle),
+    total: list.totalItems,
+    page: list.page,
+    pageSize: list.perPage,
+    totalPages: Math.max(1, list.totalPages),
+  };
 }
 
 export async function pbGetPublishedArticleBySlug(slug: string): Promise<Article | null> {
   const normalized = slug.trim().toLowerCase();
   if (!normalized) return null;
 
+  const pb = createServerPocketBase();
+  const filter = pb.filter(
+    'slug = {:slug} && status = "published" && publishedAt != ""',
+    { slug: normalized }
+  );
+
   try {
-    const pb = createServerPocketBase();
-    const filter = pb.filter(
-      'slug = {:slug} && status = "published" && publishedAt != ""',
-      { slug: normalized }
-    );
     const record = await pb.collection("articles").getFirstListItem(filter);
     return mapPocketBaseRecordToArticle(record);
-  } catch {
-    return null;
+  } catch (err) {
+    if (err instanceof ClientResponseError && err.status === 404) {
+      return null;
+    }
+    throw err;
   }
 }
 

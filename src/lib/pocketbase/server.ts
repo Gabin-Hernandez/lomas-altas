@@ -16,11 +16,22 @@ function assertServerContext(): void {
 
 export function getPocketBaseUrl(): string {
   assertServerContext();
-  const raw = process.env.POCKETBASE_URL?.trim();
+  const raw =
+    process.env.POCKETBASE_URL?.trim() ||
+    process.env.NEXT_PUBLIC_POCKETBASE_URL?.trim();
   if (!raw) {
     throw new Error(
-      "Missing POCKETBASE_URL environment variable. Configure POCKETBASE_URL in server environment."
+      "Missing POCKETBASE_URL (or NEXT_PUBLIC_POCKETBASE_URL) environment variable. Configure PocketBase URL in server environment."
     );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`Invalid PocketBase URL: "${raw}"`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid PocketBase URL protocol: "${parsed.protocol}"`);
   }
   return raw.replace(/\/+$/, "");
 }
